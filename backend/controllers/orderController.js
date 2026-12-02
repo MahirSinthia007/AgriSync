@@ -191,11 +191,11 @@ const placeOrder = async (req, res) => {
       }
 
       // NEW: Calculate delivery fee based on type if not provided
-      let dFee = parseFloat(deliveryFee) || 0;
-      if (dFee === 0) {
-        dFee = deliveryType === 'instant' ? 150 : 60; // Instant costs more
-      }
-      const disc = parseFloat(discountAmount) || 0;
+      // Fee is server-defined; never trust the client-sent deliveryFee
+      const dFee = deliveryType === 'instant' ? 150 : 60;
+      // Clamp to [0, subtotal] so the total can never go below the delivery fee
+      // shortcut: client still chooses the discount; move to server-side Promotion rules
+      const disc = Math.min(Math.max(parseFloat(discountAmount) || 0, 0), subtotal);
       const totalAmount = subtotal + dFee - disc;
       console.log('Subtotal:', subtotal, 'DeliveryFee:', dFee, 'Discount:', disc, 'Total:', totalAmount);
 
@@ -243,13 +243,19 @@ const placeOrder = async (req, res) => {
             },
           });
 
-          const oldStock = item.product.stock;
-          const newStock = oldStock - item.quantity;
-
-          await tx.product.update({
-            where: { id: item.productId },
-            data: { stock: newStock },
+          // Atomic conditional decrement: concurrent orders can't overwrite each other
+          const stockUpdate = await tx.product.updateMany({
+            where: { id: item.productId, stock: { gte: item.quantity } },
+            data: { stock: { decrement: item.quantity } },
           });
+          if (stockUpdate.count !== 1) {
+            throw Object.assign(new Error(`Insufficient stock for ${item.product.name}`), { status: 400 });
+          }
+          const { stock: newStock } = await tx.product.findUniqueOrThrow({
+            where: { id: item.productId },
+            select: { stock: true },
+          });
+          const oldStock = newStock + item.quantity;
 
           await tx.inventoryLog.create({
             data: {
@@ -349,7 +355,7 @@ const placeOrder = async (req, res) => {
     console.error('Error name:', error.name);
     console.error('Error message:', error.message);
     console.error('Error stack:', error.stack);
-    res.status(500).json({ message: error.message });
+    res.status(error.status || 500).json({ message: error.status ? error.message : 'Failed to place order' });
   }
 };
 
@@ -580,7 +586,9 @@ const updateOrderStatus = async (req, res) => {
         }
         const currentIndex = flow.indexOf(existingOrder.status);
         const newIndex = flow.indexOf(status);
-        if (newIndex > currentIndex || status === 'cancelled') {
+        // Cancel only before shipping; never move a cancelled order forward or back
+        const cancelAllowed = ['pending', 'confirmed', 'processing', 'awaiting_delivery'].includes(existingOrder.status);
+        if (status === 'cancelled' ? cancelAllowed : existingOrder.status !== 'cancelled' && newIndex > currentIndex) {
           canUpdate = true;
         }
       }
